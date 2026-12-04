@@ -207,6 +207,14 @@ def _text(value: Any) -> Optional[str]:
     return str(value) if value is not None else None
 
 
+def _position(component: dict[str, Any]) -> float:
+    """The live response uses ``"body"`` for some components, not a number."""
+    try:
+        return float(component.get("position") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _drop_none(mapping: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in mapping.items() if value is not None}
 
@@ -282,17 +290,17 @@ def _tracking_fields(components: dict[str, Any]) -> dict[str, Any]:
 def parse_order_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract compact order rows from the list response component map."""
     components = _components(payload)
-    indexed: list[tuple[float, dict[str, Any]]] = []
-    for key, component in components.items():
+    indexed: list[tuple[float, int, dict[str, Any]]] = []
+    for index, (key, component) in enumerate(components.items()):
         if not key.startswith("pc_om_list_order_") or not isinstance(component, dict):
             continue
         fields = component.get("fields")
         if not isinstance(fields, dict):
             continue
-        indexed.append((float(component.get("position") or 0), fields))
-    indexed.sort(key=lambda item: item[0])
+        indexed.append((_position(component), index, fields))
+    indexed.sort(key=lambda item: (item[0], item[1]))
     rows: list[dict[str, Any]] = []
-    for _, fields in indexed:
+    for _, _, fields in indexed:
         lines = fields.get("orderLines") or []
         line = lines[0] if lines and isinstance(lines[0], dict) else {}
         rows.append(

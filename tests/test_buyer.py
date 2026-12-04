@@ -176,6 +176,14 @@ def test_parse_order_rows():
     assert rows[1]["status"] == "Shipped"
 
 
+def test_parse_order_rows_accepts_non_numeric_position():
+    payload = json.loads(json.dumps(LIST_FIXTURE))
+    payload["data"]["data"]["pc_om_list_order_1"]["position"] = "body"
+    payload["data"]["data"]["pc_om_list_order_2"]["position"] = "body"
+    rows = buyer.parse_order_rows(payload)
+    assert [row["order_id"] for row in rows] == ["1000000000000001", "1000000000000003"]
+
+
 def test_parse_order_detail_excludes_address_and_includes_tracking():
     result = buyer.parse_order_detail(DETAIL_FIXTURE, "1000000000000001")
     assert result["ok"] is True
