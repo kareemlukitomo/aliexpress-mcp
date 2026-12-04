@@ -179,6 +179,16 @@ there is no credential or hard dependency to gate on. A blocked AliExpress
 upstream is a per-request condition surfaced in the tool response, not container
 ill-health.
 
+## Container image
+
+This fork publishes no image to public GHCR. Build it for the homelab Harbor
+registry:
+
+```bash
+docker build -t registry.kareem.one/mcp/aliexpress-mcp:<tag> .
+docker push registry.kareem.one/mcp/aliexpress-mcp:<tag>
+```
+
 ## Caveats
 
 This talks to **undocumented** AliExpress endpoints. That is inherent to the
