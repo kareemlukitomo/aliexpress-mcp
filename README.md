@@ -38,6 +38,64 @@ Responses are shaped as clean dicts (`{query, returned, total, items: [...]}` fo
 search). On an anti-bot block or a transport error the tool returns
 `{"error": "..."}` rather than raising.
 
+### Buyer session (optional, read-only)
+
+The catalog tools need no credentials. The buyer tools answer questions about
+the operator's own orders. They are off by default.
+
+The buyer surface is available only when all three conditions are true:
+
+- `AE_BUYER_TOOLS=enabled`
+- `AE_COOKIE_JAR` points to a mounted Netscape cookie jar
+- The jar contains `xman_t`
+
+The jar is a live credential. Mount it from a read-only Secret. Do not commit it
+or copy it into an image layer. At startup the server copies the jar to
+`/tmp/aliexpress/cookies.txt` with mode 0600. It signs each MTop call with
+`_m_h5_tk` and rotates `_m_h5_tk` and `_m_h5_tk_enc` together.
+
+| Tool | Purpose |
+| --- | --- |
+| `aliexpress_session_status` | Session state, `xman_t` and `_m_h5_tk` expiry, last success, daily budget. |
+| `aliexpress_list_orders` | Compact rows for `all`, `to_pay`, `processing`, `shipped`, `completed`, `deleted`. No address or payment detail. |
+| `aliexpress_get_order` | One order: status, dates, store, line items, price breakdown, expected delivery, and tracking when present. No address, phone, or payment detail. |
+
+AliExpress can cap a page independently of `page_size`, and it may ignore the
+status filter for some accounts.
+
+Every buyer failure returns one class and a short hint:
+
+| Class | Meaning |
+| --- | --- |
+| `reauth_required` | `xman_t` is missing or expired, or the login redirected. Refresh the jar. |
+| `challenge_required` | AliExpress wants `x5sec` / Baxia verification. This server does not solve it. |
+| `rate_limited` | HTTP 429 or an MTop traffic limit. |
+| `upstream_changed` | The response shape or API name changed. |
+| `upstream_error` | Any other upstream failure. |
+
+`/healthz` stays process-only. `/readyz` runs a cached authenticated order call
+(10 minute TTL) and returns 503 when the session needs attention. Do not wire
+`/readyz` into liveness: a stale cookie must not restart the process.
+
+Environment:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AE_BUYER_TOOLS` | `disabled` | `enabled` registers the buyer tools. |
+| `AE_COOKIE_JAR` | unset | Mounted Netscape jar. No jar means no buyer tools. |
+| `AE_COOKIE_JAR_COPY` | `/tmp/aliexpress/cookies.txt` | Writable live copy. |
+| `AE_BUYER_READY_TTL_S` | `600` | `/readyz` and `session_status` cache seconds. |
+| `AE_BUYER_DAILY_BUDGET` | `200` | Rolling 24 hour MTop call limit. |
+| `AE_BUYER_MIN_GAP_S` / `AE_BUYER_MAX_GAP_S` | `0.2` / `0.8` | Random pause between calls. |
+| `AE_BUYER_TIMEOUT_S` | `20` | Per-request timeout. |
+
+Use one replica. Two processes that refresh `_m_h5_tk` at the same time can
+produce `FAIL_SYS_ILLEGAL_ACCESS`.
+
+To refresh the snapshot, log in to AliExpress in Firefox, export the
+`.aliexpress.com` cookies to a Netscape jar, replace the Secret file, and
+restart the pod. To revoke the session, sign out all devices in AliExpress.
+
 ### How product detail is fetched (and why a browser)
 
 AliExpress can gate direct MTop calls with `FAIL_SYS_USER_VALIDATE` /

@@ -21,9 +21,11 @@ from typing import Annotated, Any, Optional
 
 from fastmcp import FastMCP
 from pydantic import Field
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from aliexpress_mcp import buyer
 from aliexpress_mcp.aliexpress_client import (
     CURRENCY,
     LOCALE,
@@ -34,6 +36,11 @@ from aliexpress_mcp.aliexpress_client import (
 )
 
 log = logging.getLogger("aliexpress-mcp")
+
+# One process-wide owner of the buyer jar and the MTop refresh path. When the
+# optional Secret is absent, ``available`` is false and the buyer tools are not
+# registered at all.
+_buyer = buyer.BuyerSession()
 
 
 def _coerce_int(
@@ -245,6 +252,95 @@ def get_aliexpress_product(
 
 
 # --------------------------------------------------------------------------- #
+# buyer tools (opt-in, read-only)
+# --------------------------------------------------------------------------- #
+
+
+def _buyer_failure(exc: buyer.BuyerError) -> dict[str, Any]:
+    """Return a stable failure class instead of a stack trace."""
+    return {"ok": False, "error": exc.code, "hint": exc.hint}
+
+
+if _buyer.available:
+
+    @mcp.tool
+    def aliexpress_session_status() -> dict[str, Any]:
+        """Report the state of the read-only buyer session.
+
+        Requires the buyer session cookie snapshot. Returns the state machine
+        value, the `xman_t` and `_m_h5_tk` expiry times, the last successful
+        call, and the daily request budget. It returns `reauth_required` if the
+        snapshot is stale. It never returns cookie values.
+        """
+        return _buyer.status()
+
+    @mcp.tool
+    def aliexpress_list_orders(
+        status: Annotated[
+            str,
+            Field(
+                description=(
+                    "Order status: 'all', 'to_pay', 'processing', 'shipped', "
+                    "'completed', or 'deleted'."
+                )
+            ),
+        ] = "all",
+        page: Annotated[
+            str | int, Field(description="Result page, 1-indexed.")
+        ] = 1,
+        page_size: Annotated[
+            str | int, Field(description="Rows to request per page (1-50).")
+        ] = 10,
+    ) -> dict[str, Any]:
+        """List the operator's own AliExpress orders, newest first.
+
+        Read-only. Requires the buyer session and returns `reauth_required` if
+        the cookie snapshot is stale. Each row has the order id, date, status,
+        total, currency, item count, store, first item title and detail URL. No
+        address or payment detail is returned.
+
+        AliExpress may cap the page independently of `page_size`.
+        """
+        page = _coerce_int(page, "page", ge=1) or 1
+        page_size = _coerce_int(page_size, "page_size", ge=1) or 10
+        try:
+            return _buyer.list_orders(
+                status=status, page=page, page_size=page_size
+            )
+        except buyer.BuyerError as exc:
+            return _buyer_failure(exc)
+        except ValueError as exc:
+            return {"ok": False, "error": "invalid_argument", "hint": str(exc)}
+
+    @mcp.tool
+    def aliexpress_get_order(
+        order_id: Annotated[
+            str | int,
+            Field(
+                description=(
+                    "Numeric AliExpress order id, for example from "
+                    "aliexpress_list_orders."
+                )
+            ),
+        ],
+    ) -> dict[str, Any]:
+        """Read one of the operator's AliExpress orders.
+
+        Read-only. Requires the buyer session and returns `reauth_required` if
+        the cookie snapshot is stale. Returns the order status, dates, store,
+        line items, price breakdown, expected delivery, and the tracking number
+        and carrier when AliExpress provides them. It excludes the buyer
+        address, phone number, and payment detail.
+        """
+        try:
+            return _buyer.get_order(str(order_id))
+        except buyer.BuyerError as exc:
+            return _buyer_failure(exc)
+        except ValueError as exc:
+            return {"ok": False, "error": "invalid_argument", "hint": str(exc)}
+
+
+# --------------------------------------------------------------------------- #
 # transport
 # --------------------------------------------------------------------------- #
 
@@ -260,12 +356,37 @@ async def healthz(_: Request) -> JSONResponse:
     return JSONResponse(liveness())
 
 
+@mcp.custom_route("/readyz", methods=["GET"])
+async def readyz(_: Request) -> JSONResponse:
+    """Buyer-session readiness for monitoring.
+
+    This route is not wired into the liveness probe. A stale cookie must not
+    restart the process or hide the catalog tools. The authenticated order
+    check is cached for `AE_BUYER_READY_TTL_S` seconds (default 600).
+    """
+    if not _buyer.available:
+        return JSONResponse(
+            {"ready": False, "state": buyer.DISABLED}, status_code=503
+        )
+    state = await run_in_threadpool(_buyer.status)
+    ready = state.get("state") == buyer.AUTHENTICATED
+    return JSONResponse(
+        {"ready": ready, **state}, status_code=200 if ready else 503
+    )
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    log.info("aliexpress-mcp starting (market=%s currency=%s locale=%s)", REGION, CURRENCY, LOCALE)
+    log.info(
+        "aliexpress-mcp starting (market=%s currency=%s locale=%s buyer_tools=%s)",
+        REGION,
+        CURRENCY,
+        LOCALE,
+        _buyer.available,
+    )
 
     from aliexpress_mcp import browser
 
